@@ -8,7 +8,7 @@ the host cards (power, voltage, current, energy, relay) and, with a host id,
 the badge of that host card.
 A header pill shows the total (mains Shellys, optionally plus the host
 readings) and opens the Power tab, a sandboxed frame with the power graph
-(also shown on the Hosts view).  The history (24 h) is kept in data/.
+(also shown on the Hosts view).  The history (24 h, plus 5-min averages for 7 d and hourly ones for 365 d) is kept in data/.
 A background task polls everything; contributions render the result.
 """
 
@@ -30,7 +30,11 @@ _MAX_BODY = 64 * 1024
 HISTORY_S = 24 * 3600          # graph history kept
 SAMPLE_GAP_S = 14.5            # at most one sample per ~15 s (24 h ≈ 5760 samples)
 SAVE_EVERY_S = 300             # history written to data/ this often
-RANGES = {"1h": 3600, "6h": 6 * 3600, "24h": 24 * 3600}
+WEEK_S = 7 * 24 * 3600         # coarse history for the week graph
+WEEK_STEP_S = 300              # one 5-min average per week row (7 d ≈ 2016 rows)
+YEAR_S = 365 * 24 * 3600       # hourly averages for the month and year graphs
+YEAR_STEP_S = 3600             # 365 d = 8760 rows
+RANGES = {"1h": 3600, "6h": 6 * 3600, "24h": 24 * 3600, "7d": WEEK_S, "30d": 30 * 24 * 3600, "1y": YEAR_S}
 MAX_POINTS = 360               # points per series sent to the graph
 
 
@@ -141,6 +145,29 @@ def shelly_base(address: str) -> str:
     return "%s://%s%s" % (parts.scheme, parts.netloc, parts.path.rstrip("/"))
 
 
+def average_rows(rows: list[dict[str, Any]], t: int) -> dict[str, Any]:
+    """One week row from history samples: means of total, hosts and each meter, the last counters."""
+    def mean(vals):
+        vals = [v for v in vals if v is not None]
+        return round(sum(vals) / len(vals), 1) if vals else None
+    addrs = {a for r in rows for a in (r.get("m") or {})}
+    wh = next((r["wh"] for r in reversed(rows) if r.get("wh")), {})
+    return {"t": t, "total": mean(r.get("total") for r in rows), "hosts": mean(r.get("hosts") for r in rows),
+            "m": {a: mean((r.get("m") or {}).get(a) for r in rows) for a in addrs}, "wh": dict(wh)}
+
+
+def _roll(src: list[dict[str, Any]], dst: list[dict[str, Any]], step: int, keep: int, now: float) -> bool:
+    """Append one average of src to dst once `step` has passed since dst's last row; True if appended."""
+    last = dst[-1]["t"] if dst else now - step
+    if now - last < step:
+        return False
+    since = max(last, now - step)                 # after a downtime: only the last step, not the gap
+    dst.append(average_rows([r for r in src if r["t"] > since], round(now)))
+    while dst and dst[0]["t"] < now - keep:
+        dst.pop(0)
+    return True
+
+
 def _num(value: Any, default: float) -> float:
     try:
         if isinstance(value, bool):
@@ -206,7 +233,7 @@ PILL_CSS = (
 
 class Wattage(Plugin):
     name = "wattage"
-    version = "1.6.1"
+    version = "1.7.0"
     description = "Current power draw (W) and GPU power on each host card, Shelly meters above them"
     min_core_version = "8.3.0"
     plugin_api_version = 2
@@ -220,6 +247,8 @@ class Wattage(Plugin):
         self._shelly_rpc: dict[str, str] = {}         # base url -> status path that worked
         self._last_poll = 0.0
         self._history: list[dict[str, Any]] = []      # {t, total, hosts, m: {addr: w}}
+        self._week: list[dict[str, Any]] = []         # 5-min averages, same row shape
+        self._year: list[dict[str, Any]] = []         # hourly averages of the week rows
         self._last_save = time.time()
         try:                              # resolved now: at unload the context is already closed
             self._hist_path: str | None = os.path.join(ctx.data_dir(), "history.json")
@@ -235,32 +264,41 @@ class Wattage(Plugin):
     def _history_path(self) -> str | None:
         return self._hist_path
 
-    def _load_history(self) -> None:
-        path = self._history_path()
+    def _week_path(self, name: str = "week.json") -> str | None:
+        return self._hist_path and os.path.join(os.path.dirname(self._hist_path), name)
+
+    @staticmethod
+    def _read_rows(path: str | None, keep_s: int) -> list[dict[str, Any]]:
         if not path:
-            return
+            return []
         try:
             with open(path) as f:
                 rows = json.load(f)
         except (OSError, ValueError):
-            return
-        cutoff = time.time() - HISTORY_S
-        if isinstance(rows, list):
-            self._history = [r for r in rows if isinstance(r, dict) and _num(r.get("t"), 0) >= cutoff]
+            return []
+        cutoff = time.time() - keep_s
+        return [r for r in rows if isinstance(r, dict) and _num(r.get("t"), 0) >= cutoff] \
+            if isinstance(rows, list) else []
+
+    def _load_history(self) -> None:
+        self._history = self._read_rows(self._history_path(), HISTORY_S)
+        self._week = self._read_rows(self._week_path(), WEEK_S)
+        self._year = self._read_rows(self._week_path("year.json"), YEAR_S)
 
     def _save_history(self) -> None:
-        path = self._history_path()
-        if not path:
-            return
         with self._lock:
-            rows = list(self._history)
-        tmp = path + ".tmp"
-        try:
-            with open(tmp, "w") as f:
-                json.dump(rows, f, separators=(",", ":"))
-            os.replace(tmp, path)
-        except OSError:
-            pass
+            files = [(self._history_path(), list(self._history)), (self._week_path(), list(self._week)),
+                     (self._week_path("year.json"), list(self._year))]
+        for path, rows in files:
+            if not path:
+                continue
+            tmp = path + ".tmp"
+            try:
+                with open(tmp, "w") as f:
+                    json.dump(rows, f, separators=(",", ":"))
+                os.replace(tmp, path)
+            except OSError:
+                pass
         self._last_save = time.time()
 
     def _record(self) -> None:
@@ -277,6 +315,8 @@ class Wattage(Plugin):
             cutoff = now - HISTORY_S
             while self._history and self._history[0]["t"] < cutoff:
                 self._history.pop(0)
+            if _roll(self._history, self._week, WEEK_STEP_S, WEEK_S, now):
+                _roll(self._week, self._year, YEAR_STEP_S, YEAR_S, now)
         if now - self._last_save >= SAVE_EVERY_S:
             self._save_history()
 
@@ -514,8 +554,10 @@ class Wattage(Plugin):
         span = RANGES.get(str(params.get("range")), RANGES["1h"])
         cfg = self._cfg()
         now = time.time()
+        src, step = ((self._history, SAMPLE_GAP_S) if span <= HISTORY_S else
+                     (self._week, WEEK_STEP_S) if span <= WEEK_S else (self._year, YEAR_STEP_S))
         with self._lock:
-            rows = [r for r in self._history if r["t"] >= now - span]
+            rows = [r for r in src if r["t"] >= now - span]
         mains = {a: r["name"] for a, r in cfg["shellys"].items() if not r["host_id"]}
         bucket = max(span / MAX_POINTS, SAMPLE_GAP_S)
         keys = ["total", "hosts"] + ["m:" + a for a in mains]
@@ -539,9 +581,9 @@ class Wattage(Plugin):
         out = [s for s in out if any(v is not None for _, v in s["points"])]
         return {"range": span, "now": round(now), "with_hosts": bool(cfg["total_hosts"]),
                 "warn_w": cfg["warn_w"], "bad_w": cfg["bad_w"], "series": out,
-                "stats": self._stats(rows, list(mains), cfg)}
+                "stats": self._stats(rows, list(mains), cfg, step)}
 
-    def _stats(self, rows, mains: list[str], cfg) -> dict[str, Any]:
+    def _stats(self, rows, mains: list[str], cfg, step: float = SAMPLE_GAP_S) -> dict[str, Any]:
         """Now/avg/min/max of the total, energy in the range and a per-day projection.
 
         Energy: the Shelly lifetime counters (exact) when every mains meter has
@@ -552,7 +594,7 @@ class Wattage(Plugin):
         if not pts:
             return {}
         vals = [w for _, w in pts]
-        gap = max(3 * cfg["interval"], 3 * SAMPLE_GAP_S)
+        gap = max(3 * cfg["interval"], 3 * step)
         wh = covered = 0.0
         for (t0, w0), (t1, w1) in zip(pts, pts[1:]):
             if 0 < t1 - t0 <= gap:

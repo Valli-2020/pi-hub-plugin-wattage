@@ -23,6 +23,11 @@
     var d = new Date(t * 1000);
     return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
   }
+  function wday(t) { return new Date(t * 1000).toLocaleDateString(undefined, { weekday: 'short' }); }
+  function dm(t) { var d = new Date(t * 1000); return d.getDate() + '.' + (d.getMonth() + 1) + '.'; }
+  function when(t) {
+    return range === '7d' ? wday(t) + ' ' + hhmm(t) : range === '30d' ? dm(t) + ' ' + hhmm(t) : range === '1y' ? dm(t) : hhmm(t);
+  }
   function colour(i, key) {
     if (key === 'total') return v('--accent', '#b45309');
     if (key === 'hosts') return v('--muted', '#6b7280');
@@ -122,7 +127,7 @@
   var sub = el('span', 'sub', ''); title.appendChild(sub);
   head.appendChild(title);
   var seg = el('div', 'seg');
-  ['1h', '6h', '24h'].forEach(function (r) {
+  ['1h', '6h', '24h', '7d', '30d', '1y'].forEach(function (r) {
     var b = el('button', r === range ? 'on' : '', r);
     b.type = 'button';
     b.addEventListener('click', function () {
@@ -267,10 +272,20 @@
     // x labels
     var span = g0.t1 - g0.t0, step = span <= 3600 ? 600 : span <= 6 * 3600 ? 3600 : 4 * 3600;
     g.textAlign = 'center'; g.textBaseline = 'top';
-    for (var t = Math.ceil(g0.t0 / step) * step; t <= g0.t1; t += step) {
+    var ticks = [], label = hhmm, DAY = 24 * 3600;
+    if (span > 60 * DAY) {                        // year: the 1st of each month, labelled with the month
+      var mo = new Date(g0.t0 * 1000); mo.setHours(0, 0, 0, 0); mo.setDate(1); mo.setMonth(mo.getMonth() + 1);
+      for (; mo.getTime() / 1000 <= g0.t1; mo.setMonth(mo.getMonth() + 1)) ticks.push(mo.getTime() / 1000);
+      label = function (t) { return new Date(t * 1000).toLocaleDateString(undefined, { month: 'short' }); };
+    } else if (span > DAY) {                      // week / month: local midnights, every day or every 5th
+      var every = span > 8 * DAY ? 5 : 1, md = new Date(g0.t0 * 1000); md.setHours(24, 0, 0, 0);
+      for (var k = 0; md.getTime() / 1000 <= g0.t1; md.setDate(md.getDate() + 1), k++) if (k % every === 0) ticks.push(md.getTime() / 1000);
+      label = every > 1 ? dm : wday;
+    } else for (var t = Math.ceil(g0.t0 / step) * step; t <= g0.t1; t += step) ticks.push(t);
+    ticks.forEach(function (t) {
       var x = g0.x(t);
-      if (x > PAD.l + 14 && x < w - PAD.r - 14) g.fillText(hhmm(t), x, H - PAD.b + 6);
-    }
+      if (x > PAD.l + 14 && x < w - PAD.r - 14) g.fillText(label(t), x, H - PAD.b + 6);
+    });
     // thresholds
     [['warn_w', '--warn', '#b45309'], ['bad_w', '--bad', '#b91c1c']].forEach(function (th) {
       var tv = data && data[th[0]];
@@ -313,7 +328,7 @@
         g.strokeStyle = v('--border-strong', '#9ca3af'); g.lineWidth = 1;
         g.beginPath(); g.moveTo(hx, PAD.t); g.lineTo(hx, H - PAD.b); g.stroke();
         tip.textContent = '';
-        tip.appendChild(el('div', 'tt', hhmm(ref[0])));
+        tip.appendChild(el('div', 'tt', when(ref[0])));
         series.forEach(function (s, i) {
           var p = s.points[hover], row = el('div', 'tr');
           var dot = el('span', 'dot'); dot.style.background = colour(i, s.key); row.appendChild(dot);

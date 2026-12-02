@@ -4,6 +4,14 @@ All notable changes to this plugin are documented here. Releases follow
 the repo-tag = version convention; each GitHub release ships the two
 assets `pihub-plugin.json` and the versioned tarball.
 
+## [1.7.0] - 2026-12-02
+
+### Added
+- **7d, 30d and 1y ranges** in the Power tab. The week graph uses
+  5-minute averages (`data/week.json`, up to 2016 rows), month and year
+  use hourly averages (`data/year.json`, up to 8760 rows). Key figures and
+  costs (per kWh price, per day / month / year) work for every range.
+
 ## [1.6.1] - 2026-11-14
 
 ### Fixed

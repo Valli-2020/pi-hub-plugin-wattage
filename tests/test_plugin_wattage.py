@@ -256,6 +256,41 @@ def test_history_persists(tmp=None):
     assert [r["total"] for r in q._history] == [10.0], q._history     # too old dropped on load
 
 
+def test_week_history():
+    import tempfile
+    import time as _t
+    r = w.average_rows([{"t": 1, "total": 10.0, "hosts": None, "m": {"x": 10.0}, "wh": {"x": 5.0}},
+                      {"t": 2, "total": 20.0, "hosts": None, "m": {"x": 20.0, "y": 4.0}}], 9)
+    assert r == {"t": 9, "total": 15.0, "hosts": None, "m": {"x": 15.0, "y": 4.0}, "wh": {"x": 5.0}}, r
+    d = tempfile.mkdtemp()
+    p, ctx = make()
+    ctx.data_dir = lambda: d
+    p.load(ctx)
+    now = _t.time()
+    p._totals = lambda: {"total": 50.0, "hosts": None, "mains": {}}
+    p._record()
+    assert len(p._week) == 1 and p._week[0]["total"] == 50.0, p._week      # first sample opens the week
+    assert len(p._year) == 1 and p._year[0]["total"] == 50.0, p._year      # and the year
+    p._history[-1]["t"] -= 60                                                # allow the next sample
+    p._record()
+    assert len(p._week) == 1                                                 # same 5 min: no new row
+    p._week = [{"t": now - 3 * 86400 + i * w.WEEK_STEP_S, "total": 100.0, "hosts": None, "m": {}, "wh": {}}
+               for i in range(288)]                                          # one full day at 100 W
+    h = p.r_history({"range": "7d"})
+    assert h["range"] == 7 * 86400 and h["stats"]["avg"] == 100.0, h["stats"]
+    assert abs(h["stats"]["kwh"] - 2.4) < 0.02, h["stats"]                  # 5-min rows still integrate
+    p._year = [{"t": now - 200 * 86400 + i * 3600, "total": 40.0, "hosts": None, "m": {}, "wh": {}}
+               for i in range(24 * 10)]                                     # 10 days at 40 W, 200 d ago
+    assert p.r_history({"range": "30d"})["stats"] == {}                     # outside 30 d
+    st = p.r_history({"range": "1y"})["stats"]
+    assert st["avg"] == 40.0 and abs(st["kwh"] - 9.6) < 0.1, st            # hourly rows still integrate
+    p.unload()
+    q, ctx2 = make()
+    ctx2.data_dir = lambda: d
+    q.load(ctx2)
+    assert len(q._week) == 288 and len(q._year) == 240, (len(q._week), len(q._year))
+
+
 def test_frame_and_routes_declared():
     p, _ = make()
     f = p.get_frames()[0]
